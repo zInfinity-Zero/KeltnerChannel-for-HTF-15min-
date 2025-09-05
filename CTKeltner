@@ -1,0 +1,141 @@
+//+------------------------------------------------------------------+
+//|        MTF Keltner Channel – Auto-load HTF History Fixed         |
+//+------------------------------------------------------------------+
+#property indicator_chart_window
+#property indicator_buffers 3
+#property indicator_plots   3
+
+#property indicator_type1   DRAW_LINE
+#property indicator_color1  clrBlue
+#property indicator_label1  "Upper Keltner"
+
+#property indicator_type2   DRAW_LINE
+#property indicator_color2  clrGray
+#property indicator_label2  "Middle Keltner"
+
+#property indicator_type3   DRAW_LINE
+#property indicator_color3  clrRed
+#property indicator_label3  "Lower Keltner"
+
+//--- input parameters
+input int    InpEMAPeriod = 20;
+input int    InpATRPeriod = 10;
+input double InpATRFactor = 2.0;
+input ENUM_TIMEFRAMES InpHTF = PERIOD_M15;
+
+//--- buffers
+double ExtUppBuffer[];
+double ExtEMABuffer[];
+double ExtDwnBuffer[];
+
+//--- indicator handles
+int ExtEMAHandle;
+int ExtATRHandle;
+
+//--- required HTF bars
+int RequiredBars;
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   SetIndexBuffer(0, ExtUppBuffer, INDICATOR_DATA);
+   SetIndexBuffer(1, ExtEMABuffer, INDICATOR_DATA);
+   SetIndexBuffer(2, ExtDwnBuffer, INDICATOR_DATA);
+
+   ArraySetAsSeries(ExtUppBuffer,true);
+   ArraySetAsSeries(ExtEMABuffer,true);
+   ArraySetAsSeries(ExtDwnBuffer,true);
+
+   //--- create HTF indicators
+   ExtEMAHandle = iMA(_Symbol, InpHTF, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   ExtATRHandle = iATR(_Symbol, InpHTF, InpATRPeriod);
+
+   if(ExtEMAHandle == INVALID_HANDLE || ExtATRHandle == INVALID_HANDLE)
+   {
+      Print("❌ Failed to create HTF handles. Error=", GetLastError());
+      return(INIT_FAILED);
+   }
+
+   RequiredBars = MathMax(InpEMAPeriod, InpATRPeriod) + 50;
+
+   IndicatorSetString(INDICATOR_SHORTNAME, "MTF Keltner ("+EnumToString(InpHTF)+")");
+
+   Print("✅ MTF Keltner initialized. Requires at least ", RequiredBars, " HTF bars.");
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+int OnCalculate(const int rates_total,
+                const int prev_calculated,
+                const datetime &time[],
+                const double &open[],
+                const double &high[],
+                const double &low[],
+                const double &close[],
+                const long &tick_volume[],
+                const long &volume[],
+                const int &spread[])
+{
+   if(rates_total <= 0) return 0;
+
+   //--- preload HTF history
+   MqlRates htf_rates[];
+   int bars_loaded = CopyRates(_Symbol, InpHTF, 0, RequiredBars, htf_rates);
+   if(bars_loaded < RequiredBars)
+   {
+      Print("⚠ Waiting for HTF history. Bars loaded=", bars_loaded, " Required=", RequiredBars);
+      return prev_calculated;
+   }
+
+   //--- ensure enough bars on chart
+   int bars_to_copy = MathMin(rates_total, bars_loaded);
+
+   //--- copy EMA/ATR buffers
+   static double emaHTF[], atrHTF[];
+   ArrayResize(emaHTF, bars_to_copy);
+   ArrayResize(atrHTF, bars_to_copy);
+
+   int copiedE = CopyBuffer(ExtEMAHandle, 0, 0, bars_to_copy, emaHTF);
+   int copiedA = CopyBuffer(ExtATRHandle, 0, 0, bars_to_copy, atrHTF);
+
+   //--- check if buffers are ready
+   if(copiedE <= 0 || copiedA <= 0)
+   {
+      if(GetLastError() == 4806)
+      {
+         //--- auto-preload: request more history and retry next tick
+         int needed = RequiredBars;
+         CopyRates(_Symbol, InpHTF, TimeCurrent() - PeriodSeconds(InpHTF)*needed, needed, htf_rates);
+         Print("⚠ HTF buffers not ready, retrying...");
+         return prev_calculated;
+      }
+      Print("❌ CopyBuffer failed. EMA=", copiedE, " ATR=", copiedA, " Err=", GetLastError());
+      return prev_calculated;
+   }
+
+   ArraySetAsSeries(emaHTF,true);
+   ArraySetAsSeries(atrHTF,true);
+
+   //--- map each LTF bar to corresponding HTF bar
+   for(int i=0; i<rates_total; i++)
+   {
+      int htf_index = iBarShift(_Symbol, InpHTF, time[i], false);
+      if(htf_index < 0 || htf_index >= copiedE || htf_index >= copiedA)
+      {
+         ExtEMABuffer[i] = EMPTY_VALUE;
+         ExtUppBuffer[i] = EMPTY_VALUE;
+         ExtDwnBuffer[i] = EMPTY_VALUE;
+         continue;
+      }
+
+      double ema_val = emaHTF[htf_index];
+      double atr_val = atrHTF[htf_index];
+
+      ExtEMABuffer[i] = ema_val;
+      ExtUppBuffer[i] = ema_val + InpATRFactor * atr_val;
+      ExtDwnBuffer[i] = ema_val - InpATRFactor * atr_val;
+   }
+
+   return rates_total;
+}
+//+------------------------------------------------------------------+
